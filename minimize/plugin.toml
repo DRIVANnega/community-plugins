@@ -1,0 +1,66 @@
+id = "DRIVANnega/minimize"
+name = "Minimize"
+version = "1.0.0"
+plugin_api = 3
+author = "DRIVANnega"
+license = "MIT"
+icon = "minimize"
+description = "Minimize windows on Hyprland by parking them on a hidden special workspace; restore them from the bar, the launcher, or a keybind."
+tags = ["hyprland", "window", "minimize", "taskbar"]
+dependencies = ["hyprctl"]
+
+# ---- plugin-level settings (Settings -> Plugins) ----
+
+[[setting]]
+key = "park_workspace"
+type = "string"
+label_key = "setting.park_workspace.label"
+description_key = "setting.park_workspace.description"
+default = "special:minimized"
+
+[[setting]]
+key = "poll_ms"
+type = "int"
+label_key = "setting.poll_ms.label"
+description_key = "setting.poll_ms.description"
+default = 1500
+min = 500
+max = 10000
+
+[[setting]]
+key = "minimize_cmd"
+type = "string"
+advanced = true
+label_key = "setting.minimize_cmd.label"
+description_key = "setting.minimize_cmd.description"
+default = "hyprctl dispatch 'hl.dsp.window.move({ workspace = \"{park}\", follow = false, window = \"address:{addr}\" })'"
+
+[[setting]]
+key = "restore_cmd"
+type = "string"
+advanced = true
+label_key = "setting.restore_cmd.label"
+description_key = "setting.restore_cmd.description"
+default = "hyprctl dispatch 'hl.dsp.window.move({ workspace = \"+0\", window = \"address:{addr}\" })' ; hyprctl dispatch 'hl.dsp.focus({ window = \"address:{addr}\" })'"
+
+# ---- entries ----
+
+[[service]]
+id = "service"
+entry = "service.luau"
+
+[[widget]]
+id = "minimized"
+entry = "widget.luau"
+
+  [[widget.setting]]
+  key = "hide_when_empty"
+  type = "bool"
+  label_key = "widget.hide_when_empty.label"
+  default = false
+
+[[launcher_provider]]
+id = "restore"
+entry = "launcher.luau"
+prefix = "/min"
+glyph = "minimize"

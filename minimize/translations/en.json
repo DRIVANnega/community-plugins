@@ -1,0 +1,17 @@
+{
+  "setting.park_workspace.label": "Workspace for minimized windows",
+  "setting.park_workspace.description": "Where minimized windows go: special:minimized (hidden), or a normal workspace like 10 or name:minimized that your bar shows.",
+  "setting.poll_ms.label": "Refresh interval (ms)",
+  "setting.poll_ms.description": "How often the list of minimized windows is refreshed.",
+  "setting.minimize_cmd.label": "Minimize command",
+  "setting.minimize_cmd.description": "Shell command run to minimize a window. Placeholders: {addr}, {park}.",
+  "setting.restore_cmd.label": "Restore command",
+  "setting.restore_cmd.description": "Shell command run to restore a window. Placeholder: {addr}.",
+  "widget.hide_when_empty.label": "Hide when nothing is minimized",
+  "tooltip.title": "Minimized windows",
+  "tooltip.empty": "No minimized windows",
+  "launcher.empty": "No minimized windows",
+  "notify.title": "Minimize",
+  "notify.none": "No minimized windows to restore.",
+  "notify.no_window": "No focused window to minimize."
+}
