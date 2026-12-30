@@ -41,12 +41,17 @@ def notify(repo, pull_request) -> int:
 
     pull_request.create_issue_comment(
         f"<!-- {NOTIFY_MARKER} -->\n"
-        f"CC @{author}: this pull request was automatically moved to draft until you have had a chance "
-        "to look at it. It will be marked ready for review automatically once you reply here."
+        "**PR author: do not click “Ready for review” while this PR is waiting for the plugin author. "
+        "We may close this PR if you mark it ready early.**\n\n"
+        f"@{author}, this PR was moved to draft for your review. "
+        "It will be marked ready when you reply here or approve the current commit in a GitHub review. "
+        "Review approvals are checked daily. If the PR closes while waiting, reply here to request reopening."
     )
 
     if pull_request.state == "open" and not pull_request.draft:
         pull_request.convert_to_draft()
+    if pull_request.state == "open":
+        pull_request.add_to_labels("waiting-for-plugin-author")
 
     return 0
 

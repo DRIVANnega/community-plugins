@@ -11,7 +11,9 @@ math.randomseed(noctalia.nowMs())
 local STOP_GRACE_TICKS = 3 -- a daemon acknowledged the shutdown
 local STOP_TIMEOUT_TICKS = 6 -- nothing answered the shutdown
 local START_TIMEOUT_TICKS = 15
-local IDLE_POLL_TICKS = 3 -- panel closed and nothing in progress
+-- Panel closed and nothing in progress. The daemon reports new requests and
+-- transfers with a "changed" line, so this poll is only a safety net.
+local IDLE_POLL_TICKS = 30
 local MAX_POLL_FAILURES = 3
 -- Seconds before retrying a failed start, doubled after every failure.
 local FIRST_BACKOFF = 5
@@ -25,6 +27,7 @@ local ticks = 0
 local gen = 0 -- generation of the daemon stream we own
 local stopAcked = false -- a daemon answered our shutdown request
 local polling = false
+local pollAgain = false -- a change arrived while a poll was running
 local failures = 0
 local backoff = FIRST_BACKOFF
 local lastBusy = false
@@ -48,6 +51,10 @@ local ABORT_QUIET_SECONDS = 30
 -- They still wait in the panel.
 local STRANGER_ALERTS_PER_MINUTE = 3
 local strangerAlerts = {} -- os.time() of the recent alerts
+-- Seconds between the two refreshes after a wake-up. The network may still
+-- be connecting during the first one.
+local RESUME_REFRESH_DELAY_SECONDS = 10
+local resumeRefreshAt = 0
 
 local function strangerMayAlert()
   local now = os.time()
@@ -173,41 +180,47 @@ end
 -- ~/.cargo/bin, where `cargo install` puts it, so that is tried too.
 local CONTROLLER_SOURCES = lib.PLUGIN_DIR .. "/controller"
 
-local function versionParts(text)
-  local major, minor, patch = tostring(text or ""):match("(%d+)%.(%d+)%.(%d+)")
-  if major == nil then return nil end
-  return { tonumber(major), tonumber(minor), tonumber(patch) }
-end
-
-local function olderThan(a, b)
-  for i = 1, 3 do
-    if a[i] ~= b[i] then return a[i] < b[i] end
-  end
-  return false
-end
-
 -- The version of the bundled sources: an installed controller must be at
 -- least that new, so a plugin update that changes it asks for a rebuild.
 local function requiredVersion()
   local raw = noctalia.readFile(CONTROLLER_SOURCES .. "/Cargo.toml") or ""
-  return versionParts(raw:match('\nversion%s*=%s*"([%d%.]+)"'))
+  return lib.versionParts(raw:match('\nversion%s*=%s*"([%d%.]+)"'))
 end
 
+-- The controller controller/update.sh last built, for a CARGO_HOME or
+-- CARGO_INSTALL_ROOT that only the user's shell knows about.
+local BUILT_FILE = lib.dataFile("controller-built")
+
+-- Existing controllers to try, in order of preference. The setting, when
+-- given, is the only one.
 local function candidates(onPath)
+  local list, seen = {}, {}
+  local function add(path)
+    path = lib.trim(path or "")
+    if path:sub(1, 1) == "/" and not seen[path] and noctalia.fileExists(path) then
+      seen[path] = true
+      table.insert(list, path)
+    end
+  end
   local configured = lib.trim(noctalia.getConfig("controller_path") or "")
-  if configured ~= "" then return { noctalia.expandPath(configured) } end
-  return {
-    onPath,
-    noctalia.expandPath("~/.cargo/bin/localsend-controller"),
-    noctalia.expandPath("~/.local/bin/localsend-controller"),
-  }
+  if configured ~= "" then
+    add(noctalia.expandPath(configured))
+    return list
+  end
+  add(BUILT_FILE and noctalia.readFile(BUILT_FILE))
+  add(onPath)
+  for _, name in ipairs({ "CARGO_INSTALL_ROOT", "CARGO_HOME" }) do
+    local root = noctalia.getenv(name)
+    if root ~= nil and root ~= "" then add(root .. "/bin/localsend-controller") end
+  end
+  add(noctalia.expandPath("~/.cargo/bin/localsend-controller"))
+  add(noctalia.expandPath("~/.local/bin/localsend-controller"))
+  return list
 end
 
 local function controllerMissing(message)
   noctalia.state.set("controller", nil)
-  installCommand = "cargo install --locked --path "
-    .. lib.shq(CONTROLLER_SOURCES)
-    .. " --target-dir ~/.cache/localsend-plus/target"
+  installCommand = lib.updateCommand(false)
   failAndNotify(message)
 end
 
@@ -215,39 +228,44 @@ end
 local function checkVersion(path, onChecked)
   noctalia.runAsync({ path, "--version" }, function(res)
     local data = noctalia.json.decode(lib.trim(res.stdout or ""))
-    onChecked(versionParts(type(data) == "table" and data.result and data.result.help))
+    onChecked(lib.versionParts(type(data) == "table" and data.result and data.result.help))
   end)
 end
 
 -- Finds a usable controller, publishes it as state "controller" and calls
--- onFound; otherwise fails with the install command.
+-- onFound; otherwise fails with the update command.
 local function locateController(onFound)
   noctalia.runAsync("command -v localsend-controller", function(res)
-    local path = nil
-    for _, candidate in ipairs(candidates(lib.trim(res.stdout or ""))) do
-      if candidate ~= "" and candidate:sub(1, 1) == "/" and noctalia.fileExists(candidate) then
-        path = candidate
-        break
-      end
-    end
-    if path == nil then
+    local paths = candidates(res.stdout)
+    if #paths == 0 then
       controllerMissing(tr("error.no_controller"))
       return
     end
-    checkVersion(path, function(found)
-      local needed = requiredVersion()
-      if found == nil then
-        controllerMissing(tr("error.bad_controller", { path = path }))
-      elseif needed ~= nil and olderThan(found, needed) then
-        controllerMissing(
-          tr("error.old_controller", { found = table.concat(found, "."), needed = table.concat(needed, ".") })
-        )
-      else
-        installCommand = nil
-        noctalia.state.set("controller", { path = path, version = table.concat(found, ".") })
-        onFound()
+    local found = {}
+    local function checkNext(i)
+      if i <= #paths then
+        checkVersion(paths[i], function(version)
+          table.insert(found, { path = paths[i], version = version })
+          checkNext(i + 1)
+        end)
+        return
       end
-    end)
+      local needed = requiredVersion()
+      local usable, newest = lib.pickController(found, needed)
+      if usable ~= nil then
+        installCommand = nil
+        noctalia.state.set("controller", { path = usable.path, version = table.concat(usable.version, ".") })
+        onFound()
+      elseif newest ~= nil then
+        controllerMissing(tr("error.old_controller", {
+          found = table.concat(newest.version, "."),
+          needed = table.concat(needed, "."),
+        }))
+      else
+        controllerMissing(tr("error.bad_controller", { path = paths[1] }))
+      end
+    end
+    checkNext(1)
   end)
 end
 
@@ -346,13 +364,20 @@ local function notifyIncoming(snap)
   local sender = incoming.sender and incoming.sender.fingerprint
   if not primed or (sender ~= nil and quietBy[sender] ~= nil) then return end
   if lib.favoriteOf(sender) == nil and not strangerMayAlert() then return end
-  local name = lib.peerLabel(incoming.sender)
+  local name, impostor = lib.peerLabel(incoming.sender)
+  -- A device that uses a favorite's name can only be accepted in the panel,
+  -- which shows a warning.
+  local actions = {}
+  if not impostor then table.insert(actions, { id = "accept", label = tr("panel.accept") }) end
+  table.insert(actions, { id = "decline", label = tr("panel.decline") })
+  local options = { actions = actions, onAction = "onIncomingAction", context = incoming.id }
   if incoming.messagePreview ~= nil then
-    noctalia.notify(tr("notify.title"), tr("notify.incoming_text", { name = name }))
+    noctalia.notify(tr("notify.title"), tr("notify.incoming_text", { name = name }), options)
   else
     noctalia.notify(
       tr("notify.title"),
-      tr("notify.incoming", { name = name, count = tostring(#(incoming.files or {})) })
+      tr("notify.incoming", { name = name, count = tostring(#(incoming.files or {})) }),
+      options
     )
   end
   lib.openPanel()
@@ -372,9 +397,23 @@ local function notifyTransfer(t, firstSeen)
   elseif t.state == "completed" then
     if t.direction == "incoming" and t.textMessage then
       noctalia.notify(tr("notify.title"), tr("notify.text_copied", { name = name }))
+    elseif t.direction == "incoming" then
+      local first = t.files and t.files[1]
+      local path = first and first.destinationPath
+      local options = nil
+      if path ~= nil then
+        options = {
+          actions = {
+            { id = "open_folder", label = tr("panel.open_folder") },
+            { id = "show_file", label = tr("notify.show_file") },
+          },
+          onAction = "onReceivedAction",
+          context = path,
+        }
+      end
+      noctalia.notify(tr("notify.title"), tr("notify.received", { name = name, count = count }), options)
     else
-      local key = t.direction == "incoming" and "notify.received" or "notify.sent"
-      noctalia.notify(tr("notify.title"), tr(key, { name = name, count = count }))
+      noctalia.notify(tr("notify.title"), tr("notify.sent", { name = name, count = count }))
     end
   elseif t.state == "failed" then
     noctalia.notifyError(
@@ -408,11 +447,18 @@ local function busy(snap)
 end
 
 local function poll()
-  if polling or phase ~= "running" then return end
+  if phase ~= "running" then return end
+  if polling then
+    pollAgain = true
+    return
+  end
   polling = true
+  pollAgain = false
   lib.rpc({ "snapshot" }, function(ok, snap)
     polling = false
     if phase ~= "running" then return end
+    -- The snapshot in flight may predate the change, so fetch a fresh one.
+    if pollAgain then poll() end
     if not ok or type(snap) ~= "table" then
       failures = failures + 1
       if failures >= MAX_POLL_FAILURES then
@@ -465,6 +511,8 @@ local function onDaemonLine(g, line)
     -- The mode or favorites may have changed while it was starting; one
     -- set-visibility syncs both.
     applyVisibility()
+  elseif data.event == "changed" then
+    poll()
   elseif data.event == "stopped" then
     if phase == "stopping" then
       spawn()
@@ -754,6 +802,10 @@ noctalia.state.watch("restart", restartNow)
 function update()
   ticks = ticks + 1
   if picking and os.time() - pickStarted > PICK_TIMEOUT_SECONDS then picking = false end
+  if resumeRefreshAt > 0 and os.time() >= resumeRefreshAt then
+    resumeRefreshAt = 0
+    if phase == "running" then lib.rpc({ "refresh" }, poll) end
+  end
   if tempUntil > 0 and os.time() >= tempUntil then
     tempUntil = 0
     visSeq = visSeq + 1
@@ -795,10 +847,52 @@ function onConfigChanged()
   end
 end
 
+-- Handles the buttons of an incoming request notification. The context is
+-- the request id. A request that was already answered or withdrawn is
+-- ignored, and the controller would reject it anyway.
+function onIncomingAction(action, requestId)
+  if (action ~= "accept" and action ~= "decline") or requestId ~= seenIncoming then return end
+  lib.rpc({ action, "--request", requestId }, function(ok, _, err)
+    if not ok then noctalia.notifyError(tr("notify.title"), lib.errorText(err)) end
+    poll()
+  end)
+end
+
+-- Handles the buttons of a received files notification. The context is the
+-- path of the first file.
+function onReceivedAction(action, path)
+  if type(path) ~= "string" or path:sub(1, 1) ~= "/" then return end
+  if action == "open_folder" then
+    noctalia.openPath(lib.dirname(path))
+  elseif action == "show_file" then
+    noctalia.revealPath(path)
+  end
+end
+
+-- After sleep the device list is out of date and the network may still be
+-- connecting, so the service refreshes it now and again after
+-- RESUME_REFRESH_DELAY_SECONDS. A daemon that failed to start is restarted
+-- without waiting for the backoff.
+function onResume()
+  if phase == "running" then
+    lib.rpc({ "refresh" }, poll)
+    resumeRefreshAt = os.time() + RESUME_REFRESH_DELAY_SECONDS
+  elseif phase == "failed" then
+    restartNow()
+  end
+end
+
 function onIpc(event, payload)
   if event == "refresh" then
     lib.rpc({ "refresh" }, poll)
   elseif event == "restart" then
+    restartNow()
+  elseif event == "updated" then
+    -- From controller/update.sh, with the path of the controller it built.
+    local path = lib.trim(payload or "")
+    if BUILT_FILE ~= nil and path:sub(1, 1) == "/" and lib.basename(path) == "localsend-controller" then
+      noctalia.writeFile(BUILT_FILE, path)
+    end
     restartNow()
   elseif event == "send" then
     askWhereToSend(payload)

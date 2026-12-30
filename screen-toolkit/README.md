@@ -16,7 +16,7 @@ not the original implementation.
 | Field | Value |
 | --- | --- |
 | ID | `alexander/screen-toolkit` |
-| Entries | Bar widget: `widget`; control-center shortcut: `toggle`; panels: `panel` (tools, reused by every tool + layout), `result` (result view, reused by every result), `pick` (Umbriel window picker); service: `service` |
+| Entries | Bar widget: `widget`; control-center shortcut: `toggle`; panels: `panel` (tools, reused by every tool + layout, incl. the timer view), `result` (result view, reused by every result), `pick` (Umbriel window picker); service: `service` |
 
 ## Requirements
 
@@ -26,12 +26,12 @@ annotation run through the shell's own screenshot stack (no extra binaries);
 only pixel processing and recording need external tools.
 
 - **`slurp`** — region crosshair for region recording; invisible click waiter for Annotate Window
-- **`hyprpicker`** — pixel color picking
+- **`hyprpicker`** — fallback pixel color picking on shells without the native `color-pick` IPC
 - **`tesseract`** — OCR engine (plus your language packs, e.g. `tesseract-data-eng`)
 - **`imagemagick`** — image processing
 - **`zbar`** — QR / barcode scanning (`zbarimg`)
 - **`qrencode`** — QR image for shared links (phone handoff); skipped if missing
-- **`curl`** + **`jq`** — image uploads (uguu.se / x02.me) and Google Lens
+- **`curl`** + **`jq`** — image uploads (anonymous fallback chain or x02.me) and Google Lens
 - **`ffmpeg`** + **`ffprobe`** — recording / GIF conversion and thumbnail generation
 - **`stat`** — recording file size
 - **`pkill`** — stopping active recording backends
@@ -69,6 +69,9 @@ Add the `Screen Toolkit` widget to a bar, and/or the shortcut tile in
 Settings → Control Center shortcuts. Left-click either one opens the main panel
 (or stops a recording); right-clicking the bar widget quick-picks a color. While
 a recording is active, the widget and shortcut show a pulsing red dot.
+While a delayed screenshot counts down, the widget shows an hourglass with the
+remaining time and a progress bar draining toward the capture, and the
+control-center tile switches to the same state.
 
 The main panel has two layouts, selected by the `panel-mode` setting (default:
 **Standard**) — both render inside the single reused `panel` entry:
@@ -151,6 +154,19 @@ depends on the compositor.
   fall back to a region. The uncropped monitor frame used for window crops
   is always temporary and never kept.
 - **Measure** reports the region's pixel size and copies it to the clipboard.
+- The delayed screenshot (**Timer**) is a view inside the tools panel, next
+  to the annotate/record subviews: click the Timer tile, pick minutes and
+  seconds with the quick presets (3s/5s/10s/30s/1m) or the arrow steppers,
+  then **Start** — the panel closes immediately so nothing blocks the
+  frame. The countdown runs in the service even with the panel shut: the
+  bar widget shows the hourglass, the remaining time, and a progress bar
+  draining toward the shot, and reopening the panel shows a countdown
+  chip in its header while it runs. At zero the focused monitor is
+  captured fullscreen and opens straight in the shell's annotation
+  editor — the same destination as the Markup tiles (the Keep Raw Markup
+  Captures setting applies here too), so set the screen up first and the
+  shot fires on its own. (Fullscreen only — no region/window variant; the
+  point is to set the screen up and walk away.)
 - **OCR** extracts text and copies it to the clipboard. The result includes the
   capture preview and an editable multiline text area, so you can correct, trim,
   or extend the OCR output, plus a single tool row (retry with PSM 3/6/7/11 +
@@ -160,8 +176,11 @@ depends on the compositor.
 - **QR** decodes a code and copies the text to the clipboard.
 - **Palette** copies the extracted hex colors (one per line) to the clipboard.
 - **Share** uploads the current capture and opens a share card: QR code for
-  phone handoff, expiry countdown, and upload history (uguu.se by default,
-  or up.x02.me with an API key).
+  phone handoff, expiry countdown, and upload history (free anonymous
+  hosts by default — expiring first: uguu.se, tmpfiles.org — then
+  permanent catbox.moe; or up.x02.me with an API key). The Upload
+  Provider setting pins one host (used directly, no fallback) for both
+  Share and Lens.
 
 Results are delivered to the clipboard with a notification — the panel itself
 only holds the tools. Results persist across restarts in the plugin's data
@@ -181,6 +200,8 @@ All settings live in Settings → Plugins (gear on the plugin's row).
 | `selected-ocr-lang` | `string` | `eng` | Tesseract language code; combine with `+` (e.g. `eng+fra`). |
 | `x02-api-key` | `string` | *(empty)* | up.x02.me key for longer-lived, larger uploads. |
 | `x02-expiry` | `select` | `7d` | Link lifetime when an x02 key is set: `1h`, `1d`, `7d`, `30d`, or `permanent`. |
+| `upload-provider` | `select` | `auto` | Which host Share and Lens uploads go to: `auto` (expiring hosts first — uguu.se, tmpfiles.org — then pomf.lain.la, then permanent catbox.moe), or one host directly with no fallback. Lens skips tmpfiles.org (Google can't fetch it). |
+| `color-picker-backend` | `select` | `auto` | Color picker backend: `auto` (native shell loupe, hyprpicker fallback), `native`, or `hyprpicker`. |
 | `share-skip-popover` | `bool` | `false` | Compatibility setting retained from v4. The v5 result panel copies share links directly. |
 | `annotate-keep-raw` | `bool` | `false` | Save the un-annotated capture to the screenshots folder before the annotation editor opens. Off by default: the raw stays in a temporary file and only the editor's Copy / Save output is kept. |
 | `record-audio-out` | `bool` | `false` | Record the desktop's audio output. |
@@ -208,6 +229,8 @@ noctalia msg plugin alexander/screen-toolkit:service all measure
 noctalia msg plugin alexander/screen-toolkit:service all annotate
 noctalia msg plugin alexander/screen-toolkit:service all annotateFullscreen
 noctalia msg plugin alexander/screen-toolkit:service all annotateWindow
+noctalia msg plugin alexander/screen-toolkit:service all timerStart 10
+noctalia msg plugin alexander/screen-toolkit:service all timerCancel
 noctalia msg plugin alexander/screen-toolkit:service all record
 noctalia msg plugin alexander/screen-toolkit:service all recordMp4
 noctalia msg plugin alexander/screen-toolkit:service all recordFullscreen
@@ -233,6 +256,8 @@ noctalia msg plugin alexander/screen-toolkit:service all ocrTranslate en
 noctalia msg plugin alexander/screen-toolkit:service all share /path/to/image.png
 # Save the finished recording (payload format: "gif" or "mp4")
 noctalia msg plugin alexander/screen-toolkit:service all recordSave mp4
+# Start a delayed fullscreen screenshot (payload: seconds; the picker lives in the tools panel)
+# Timer commands are listed with the rest above; this payload form starts one directly.
 ```
 
 Summary of every service command:
@@ -240,7 +265,7 @@ Summary of every service command:
 | Command | Payload | Action |
 | --- | --- | --- |
 | `toggle` | — | Open/close the single reused tools panel |
-| `colorPicker` | — | Pick a color from the screen (hyprpicker magnifier) |
+| `colorPicker` | — | Pick a color from the screen (native shell loupe, hyprpicker fallback) |
 | `ocr` | — | Extract text from a region |
 | `qr` | — | Decode a QR / barcode from a region |
 | `palette` | — | Extract hex colors from a region |
@@ -249,6 +274,8 @@ Summary of every service command:
 | `annotate` | — | Open a region in the annotation editor |
 | `annotateFullscreen` | — | Annotate the full screen |
 | `annotateWindow` | — | Hover-aim and capture a window (Hyprland) / focused window (Niri) |
+| `timerStart` | seconds | Start the countdown; fullscreen capture fires at zero (picker is the Timer view in the tools panel) |
+| `timerCancel` | — | Cancel a running countdown |
 | `record` | — | Record a region as GIF |
 | `recordMp4` | — | Record a region as MP4 |
 | `recordFullscreen` | — | Record the full screen as GIF |
@@ -280,6 +307,13 @@ Summary of every service command:
   overlay. **Pin** (floating screen overlays) and **Webcam Mirror** could not
   be ported — the v5 plugin UI has no canvas or always-on-top surfaces — so
   they are not included.
+- The delayed screenshot (**Timer**) captures the focused monitor fullscreen
+  when the countdown reaches zero and opens it in the shell's annotation
+  editor, like the Markup tiles. There is no region/window variant: the
+  point of the tool is to set the screen up, start it, and walk away, with
+  the bar widget's progress bar draining visibly so the moment of the shot
+  is never a guess. The picker lives inside the tools panel as the timer
+  view (Timer tile, then steppers and Start).
 - Recording auto-detects its backend: **fullscreen** uses `gpu-screen-recorder`
   when installed (NVENC hardware encoding — the best option on NVIDIA GPUs,
   where wl-screenrec's VAAPI path is unreliable), falling back to
@@ -305,15 +339,25 @@ Summary of every service command:
   the merged shell configuration and uses the XDG Pictures directory when
   the screenshot directory is empty.
 - The current screenshot IPC acknowledges launch, without reporting when
-  selection finishes or is cancelled. Region selection must complete within
-  the capture script's roughly ten-second file-pickup window (five seconds
-  on the legacy path). Cancelling can therefore show the no-file hint after
-  that window; reliable cancellation handling needs host IPC support.
+  selection finishes or is cancelled. Region selection may take up to ~55
+  seconds (the capture script's file-pickup window, sized to fit inside
+  core's 60 s `runAsync` clamp); cancelling after that window can show the
+  no-file hint while the overlay is still open, because a later pick has
+  nowhere to land. Reliable cancellation handling needs host IPC support
+  (e.g. a completion/cancel event or a blocking `screenshot-region`).
+- The color picker is chosen by the `color-picker-backend` setting (`auto` by
+  default: the shell's native `color-pick` loupe, correct on rotated outputs
+  where hyprpicker stretches the image, with `hyprpicker` fallback on older
+  shells). The native IPC returns as soon as the picker opens, so the picked
+  hex is read back from the clipboard; cancelling leaves the clipboard
+  untouched and ends silently. Picking the exact color already on the
+  clipboard looks identical to a cancel and also ends silently — the IPC
+  reports no completion or cancel signal.
 - Files are written to your configured screenshot/video directories and the
   plugin's persistent data directory (state, color history). Captures in `/tmp`
   are transient.
-- Network calls: Google Lens upload (uguu.se), share uploads (uguu.se or
-  up.x02.me), and `xdg-open` for search/URL results.
+- Network calls: Google Lens upload, share uploads (anonymous fallback chain
+  or up.x02.me), and `xdg-open` for search/URL results.
 
 ## Development checks
 

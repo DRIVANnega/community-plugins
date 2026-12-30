@@ -39,6 +39,12 @@ local SCRIPT_RECORD = noctalia.pluginDir() .. "/scripts/record.sh"
 local SCRIPT_SHARE = noctalia.pluginDir() .. "/scripts/share-upload.sh"
 local SCRIPT_PICKER = noctalia.pluginDir() .. "/scripts/color-picker.sh"
 
+-- Forward declarations: the timer block is compiled before the annotate
+-- helpers are defined, and a local declared after a function that calls
+-- it binds globally (nil) instead. Declare here, assign at the definitions.
+local annotateArgv
+local afterAnnotate
+
 local COLOR_PNG = "/tmp/screen-toolkit-colorpicker.png"
 -- Fixed output of the niri focused-window capture (niri IPC, no shell involved).
 local ANNOTATE_PNG = "/tmp/screen-toolkit-annotate.png"
@@ -81,7 +87,6 @@ end
 -- shell's own [shell.screenshot] cursor policy; this flag only reaches the
 -- external recorder backends (see their cursor flags in buildRecorderArgv).
 local cursorHidden = true
-local CAPTURE_DELAY = 0.15
 
 local function publish(key, value)
   noctalia.state.set(key, value)
@@ -162,9 +167,13 @@ end
 
 -- ── Native shell capture ───────────────────────────────────────────────────
 
-local SHELL_TIMEOUT_INTERACTIVE = 600000
-local SHELL_TIMEOUT_QUICK = 120000
+local SHELL_TIMEOUT_INTERACTIVE = 59000
+local SHELL_TIMEOUT_QUICK = 59000
 local SHELL_TIMEOUT_EDIT = 30000
+-- runAsync clamps timeoutMs to [50, 60000] (kMaxCommandTimeout in core's
+-- luau_host), so these are set just under the 60 s kill. The region scripts
+-- above wait up to ~55 s for a slow selection; anything larger would be
+-- killed mid-poll and report a capture failure instead of a clean no-file.
 
 -- Runs a shell-capture.sh action and maps its exit codes:
 --   10 cancelled → silent; 11 nothing saved → no_file hint;
@@ -332,15 +341,97 @@ local function pushHistory(hex)
   publish("colorHistory", history)
 end
 
+-- ── Delayed screenshot (timer) ───────────────────────────────────────────────
+--
+-- The countdown runs in this service (timerEndsAt / timerDuration state,
+-- so it keeps running after the toolkit panel closes): the bar widget
+-- draws the remaining time with a draining progress bar, so the moment of
+-- the shot is never a guess. At zero the capture fires fullscreen and
+-- hands straight to the shell's annotation editor — same destination as
+-- the Markup tiles in the tools panel.
+
+local timerEndsAt = nil
+local timerDuration = nil
+local timerSerial = 0
+
+local function clearTimerState()
+  timerEndsAt, timerDuration = nil, nil
+  publish("timerEndsAt", nil)
+  publish("timerDuration", nil)
+end
+
+local function runDelayedScreenshot()
+  -- Same destination as Markup FS: capture fullscreen, then hand the
+  -- file to the shell's annotation editor (annotateArgv honors the
+  -- Keep Raw Markup Captures setting, like the other markup tiles).
+  shellCapture(annotateArgv("annotate-fullscreen"), SHELL_TIMEOUT_QUICK, function(path)
+    publish("timerCapturePath", path)
+    afterAnnotate(path)
+  end)
+end
+
+-- The host clamps runAsync timeouts to 60 s, so a long delay is waited out
+-- in 45 s chunks that re-arm until the deadline — the callback guard still
+-- fires only once os.time() reaches timerEndsAt.
+local function scheduleTimerFinish(serial)
+  local leftMs = ((timerEndsAt or os.time()) - os.time()) * 1000
+  if leftMs < 0 then leftMs = 0 end
+  local chunk = math.min(leftMs, 45000)
+  noctalia.runAsync({ "sleep", tostring(chunk / 1000) }, function()
+    if serial ~= timerSerial then return end
+    if not timerEndsAt then return end
+    if timerEndsAt > os.time() then
+      scheduleTimerFinish(serial)
+      return
+    end
+    clearTimerState()
+    runDelayedScreenshot()
+  end, chunk + 5000)
+end
+
+local function startTimer(payload)
+  local secs = nil
+  if type(payload) == "table" then secs = tonumber(payload.seconds) end
+  if secs == nil then secs = tonumber(payload) end
+  secs = math.floor(secs or 0)
+  if secs <= 0 then
+    noctalia.notifyError(noctalia.tr("messages.timer_no_delay"))
+    return
+  end
+  if secs > 5999 then secs = 5999 end
+  timerSerial = timerSerial + 1
+  timerDuration = secs
+  timerEndsAt = os.time() + secs
+  publish("timerDuration", timerDuration)
+  publish("timerEndsAt", timerEndsAt)
+  publish("timerMinutes", math.floor(secs / 60))
+  publish("timerSeconds", secs % 60)
+  scheduleTimerFinish(timerSerial)
+end
+
+local function cancelTimer()
+  timerSerial = timerSerial + 1
+  clearTimerState()
+end
+
 -- ── Tools: color picker ────────────────────────────────────────────────────
 
 local function runColorPicker()
-  -- hyprpicker waits for an interactive pointer selection. Keep it on the
-  -- long-lived stream API; captured runAsync callbacks can time out while the
-  -- user is still choosing a color.
+  -- Native shell loupe first (color-pick IPC + clipboard readback in
+  -- color-picker.sh), hyprpicker fallback. Stays on the long-lived stream
+  -- API: picking is interactive, and a runAsync callback would time out
+  -- while the user is still choosing.
+  -- The settle lets the just-closed panel finish its close animation before
+  -- the shell freezes the screens; too short a delay captures the panel
+  -- mid-close behind the picker (visible as clipping on slower compositors).
   -- runStream only accepts a shell string on the host, so this one keeps the
   -- shell form. COLOR_PNG is a constant without spaces, needing no quoting.
-  noctalia.runStream(`sleep {CAPTURE_DELAY}; {SCRIPT_PICKER} {COLOR_PNG}`, function(line)
+  -- The backend comes from the color-picker-backend setting (auto = native
+  -- shell loupe when available, else hyprpicker); validated against the
+  -- fixed option set before interpolating.
+  local backend = cfg("color-picker-backend")
+  if backend ~= "native" and backend ~= "hyprpicker" then backend = "auto" end
+  noctalia.runStream(`sleep 0.4; {SCRIPT_PICKER} {COLOR_PNG} {backend}`, function(line)
     local r, g, b = tostring(line):match("^(%d+)%s+(%d+)%s+(%d+)$")
     if not r then return end
     r, g, b = clamp(tonumber(r)), clamp(tonumber(g)), clamp(tonumber(b))
@@ -558,7 +649,8 @@ end
 
 local function runLens()
   shellCapture({ SCRIPT_SHELL, "region-tmp" }, SHELL_TIMEOUT_INTERACTIVE, function(path)
-    noctalia.runAsync({ SCRIPT_LENS, path }, function(res)
+    local provider = cfg("upload-provider") or "auto"
+    noctalia.runAsync({ SCRIPT_LENS, path, provider }, function(res)
       if res.exitCode == 1 then
         noctalia.notifyError(noctalia.tr("messages.missing_dep", { dep = trim(res.stdout or "") }))
       elseif res.exitCode ~= 0 then
@@ -589,7 +681,7 @@ end
 
 -- ── Tools: annotate (shell editor handoff) ──────────────────────────────
 
-local function afterAnnotate(path)
+afterAnnotate = function(path)
   publish("activeTool", "annotate")
   publish("annotateResult", { capturePath = path })
   saveResults()
@@ -599,7 +691,7 @@ end
 -- the raw capture stays in a plugin-owned temp file and only the editor's
 -- Copy / Save output reaches the user's outputs; with it on, the raw is
 -- kept in the shell's screenshot folder (v2.0 behavior).
-local function annotateArgv(action)
+annotateArgv = function(action)
   if cfg("annotate-keep-raw") == true then
     return { SCRIPT_SHELL, action, "keep" }
   end
@@ -1089,13 +1181,19 @@ local SHARE_EXIT_KEYS = {
 
 -- ── Sharing ────────────────────────────────────────────────────────────────
 
-local function expirySecs(expiry, hasKey)
-  if not hasKey then return 3 * 3600 end
-  if expiry == "1h" then return 3600 end
-  if expiry == "1d" then return 86400 end
-  if expiry == "7d" then return 7 * 86400 end
-  if expiry == "30d" then return 30 * 86400 end
-  return nil
+local function expirySecs(expiry, hasKey, host)
+  if hasKey then
+    if expiry == "1h" then return 3600 end
+    if expiry == "1d" then return 86400 end
+    if expiry == "7d" then return 7 * 86400 end
+    if expiry == "30d" then return 30 * 86400 end
+    return nil
+  end
+  -- Anonymous fallback chain (see share-upload.sh): catbox and pomf links
+  -- are long-lived, tmpfiles.org keeps files ~1h, uguu.se 3h.
+  if host == "catbox" or host == "pomf" then return nil end
+  if host == "tmpfiles" then return 3600 end
+  return 3 * 3600
 end
 
 local function pushShareHistory(entry)
@@ -1121,16 +1219,26 @@ local function shareFile(file)
   end
   local apiKey = cfg("x02-api-key") or ""
   local expiry = cfg("x02-expiry") or "7d"
+  local provider = cfg("upload-provider") or "auto"
   noctalia.runAsync(
-    { SCRIPT_SHARE, file, apiKey, expiry },
+    { SCRIPT_SHARE, file, apiKey, expiry, provider },
     function(res)
       if res.exitCode ~= 0 then
         local msg = SHARE_EXIT_KEYS[res.exitCode]
         noctalia.notifyError(if msg then noctalia.tr(msg) else noctalia.tr("messages.share_unknown_error"))
         return
       end
-      local url = trim(res.stdout or "")
-      if url == "" then
+      local url = nil
+      local host = nil
+      for line in tostring(res.stdout or ""):gmatch("[^\r\n]+") do
+        local h = line:match("^host=(%S+)%s*$")
+        if h then
+          host = trim(h)
+        elseif not url then
+          url = trim(line)
+        end
+      end
+      if url == nil or url == "" then
         noctalia.notifyError(noctalia.tr("messages.share_invalid_response"))
         return
       end
@@ -1140,7 +1248,8 @@ local function shareFile(file)
         file = file,
         time = os.time(),
         expiry = expiry,
-        expirySecs = expirySecs(expiry, apiKey ~= ""),
+        expirySecs = expirySecs(expiry, apiKey ~= "", host),
+        host = host,
       }
       pushShareHistory(entry)
       publish("shareResult", entry)
@@ -1203,6 +1312,7 @@ end
 local HANDLERS = {
   colorPicker = runColorPicker, ocr = runOcr, ocrRetry = ocrRetry, qr = runQr, palette = runPalette, lens = runLens, measure = runMeasure,
   annotate = annotateRegion, annotateFullscreen = annotateFullscreen, annotateWindow = annotateWindow,
+  timerStart = startTimer, timerCancel = cancelTimer,
   record = function() runRecordRegion("gif") end, recordMp4 = function() runRecordRegion("mp4") end,
   recordFullscreen = function() runRecordFullscreen("gif") end, recordFullscreenMp4 = function() runRecordFullscreen("mp4") end,
   recordStop = recordStop,
@@ -1222,6 +1332,7 @@ local HANDLERS = {
 local CAPTURE_STARTS = {
   colorPicker = true, ocr = true, qr = true, palette = true, lens = true,
   measure = true, annotate = true, annotateFullscreen = true, annotateWindow = true,
+  timerStart = true,
   record = true, recordMp4 = true, recordFullscreen = true, recordFullscreenMp4 = true,
 }
 

@@ -1,256 +1,171 @@
 --!nonstrict
--- Spotify Lyrics Panel – 3-line synced lyrics view with album art.
---
--- Reads state from noctalia.state (published by service.luau) or directly
--- from disk fallback, and renders album art + prev / current / next lyric lines.
+local statePath = noctalia.expandPath("~/.cache/noctalia/lyrics/current.json")
+local isOpen = false
 
-local STATE_PATH = noctalia.expandPath("~/.cache/noctalia/lyrics/current.json")
-
---------------------------------------------------------------------------------
--- Layout constants
---------------------------------------------------------------------------------
-local PANEL_WIDTH   = 460
+local PANEL_WIDTH = 460
+local PANEL_HEIGHT = 280
 local PANEL_PADDING = 16
-local INNER_WIDTH   = PANEL_WIDTH - PANEL_PADDING * 2  -- 428px usable
-local PANEL_HEIGHT  = 280  -- matches plugin.toml height exactly
-local ART_SIZE      = 80   -- album art thumbnail size
+local INNER_WIDTH = PANEL_WIDTH - PANEL_PADDING * 2  -- 428
+local CURRENT_WIDTH = INNER_WIDTH - 12               -- 416 (2px bar + 10px gap)
+local LYRICS_GAP = 4
+local LINE_HEIGHT_RATIO = 1.5
+local CHAR_WIDTH_RATIO = 0.64
 
---------------------------------------------------------------------------------
--- Dynamic font sizing
---------------------------------------------------------------------------------
-
-local function fitFontSize(text, defaultSize)
-  if not text or text == "" then return defaultSize end
-  local len = #text
-  if len <= 40 then return defaultSize end
-  local reduction = math.floor((len - 40) / 15) * 2
-  return math.max(10, defaultSize - reduction)
+local function estimateLines(text, width, fontSize)
+  if not text or text == "" then return 0 end
+  local charsPerLine = math.max(1, math.floor(width / (fontSize * CHAR_WIDTH_RATIO)))
+  return math.max(1, math.ceil(#text / charsPerLine))
 end
 
---------------------------------------------------------------------------------
--- Text truncation
---------------------------------------------------------------------------------
-
-local function clampText(text, fontSize, maxLines)
-  if not text or text == "" then return text end
-  local charsPerLine = math.max(1, math.floor(INNER_WIDTH / (fontSize * 0.60)))
-  local maxChars = charsPerLine * maxLines
-  if #text > maxChars then
-    return string.sub(text, 1, maxChars - 1) .. "…"
+local function measureLyricsHeight(prevText, currentText, nextText, sideSize, curSize)
+  local total = 0
+  local count = 0
+  if prevText ~= "" then
+    total = total + estimateLines(prevText, INNER_WIDTH, sideSize) * math.ceil(sideSize * LINE_HEIGHT_RATIO)
+    count = count + 1
   end
-  return text
+  total = total + estimateLines(currentText, CURRENT_WIDTH, curSize) * math.ceil(curSize * LINE_HEIGHT_RATIO)
+  count = count + 1
+  if nextText ~= "" then
+    total = total + estimateLines(nextText, INNER_WIDTH, sideSize) * math.ceil(sideSize * LINE_HEIGHT_RATIO)
+    count = count + 1
+  end
+  return total + math.max(0, count - 1) * LYRICS_GAP
 end
 
---------------------------------------------------------------------------------
--- State Reader
---------------------------------------------------------------------------------
+local function fitLyricsLayout(prevText, currentText, nextText, budgetHeight)
+  local curSize = 16
+  local sideSize = 13
+  local total = measureLyricsHeight(prevText, currentText, nextText, sideSize, curSize)
 
-local function readStateFromFile()
-  local content = noctalia.readFile(STATE_PATH)
-  if not content or content == "" then return nil end
-  local ok, state = pcall(function() return noctalia.json.decode(content) end)
-  if ok and type(state) == "table" then return state end
-  return nil
-end
-
-local function getState()
-  local status = noctalia.state.get("lyricsStatus")
-  if status and status ~= "" then
-    return {
-      status   = status,
-      title    = noctalia.state.get("lyricsTitle")    or "",
-      artist   = noctalia.state.get("lyricsArtist")   or "",
-      prev     = noctalia.state.get("lyricsPrev")     or "",
-      current  = noctalia.state.get("lyricsCurrent")  or "",
-      next     = noctalia.state.get("lyricsNext")     or "",
-      art_path = noctalia.state.get("lyricsArtPath")  or "",
-    }
+  while total > budgetHeight and (curSize > 11 or sideSize > 10) do
+    if curSize - sideSize >= 2 and curSize > 11 then
+      curSize = curSize - 1
+    elseif sideSize > 10 then
+      sideSize = sideSize - 1
+    else
+      curSize = curSize - 1
+    end
+    total = measureLyricsHeight(prevText, currentText, nextText, sideSize, curSize)
   end
 
-  local fileState = readStateFromFile()
-  if fileState then
-    return {
-      status   = fileState.status   or "",
-      title    = fileState.title    or "",
-      artist   = fileState.artist   or "",
-      prev     = fileState.prev     or "",
-      current  = fileState.current  or "",
-      next     = fileState.next     or "",
-      art_path = fileState.art_path or "",
-    }
-  end
-
+  local capped = total > budgetHeight
   return {
-    status = "", title = "", artist = "",
-    prev = "", current = "", next = "", art_path = ""
+    curSize = curSize,
+    sideSize = sideSize,
+    curMaxLines = capped and 2 or nil,
+    sideMaxLines = capped and 1 or nil,
   }
 end
 
---------------------------------------------------------------------------------
--- Rendering
---------------------------------------------------------------------------------
-
-local function renderEmpty()
-  panel.render(ui.column({
-    flexGrow = 1, gap = 8, align = "stretch", justify = "center",
-    padding = PANEL_PADDING,
-    minWidth = PANEL_WIDTH, height = PANEL_HEIGHT,
-  }, {
-    ui.row({ justify = "center" }, {
-      ui.glyph({ name = "music", size = 28, color = "on_surface/0.2" }),
-    }),
-    ui.label({
-      text = "No music playing",
-      fontSize = 14, fontWeight = "medium",
-      color = "on_surface/0.25", textAlign = "center",
-    }),
-  }))
+local function mediaButton(player, action, glyph, label, primary)
+  return ui.button({
+    glyph = glyph, tooltip = noctalia.tr(label), variant = primary and "primary" or "ghost",
+    enabled = player ~= nil, onClick = function()
+      if player then noctalia.runAsync({ "playerctl", "--player=" .. player, action }) end
+    end,
+  })
 end
 
-local function renderPaused(title, artist, current, artPath)
-  local headerChildren = {}
+local function volumeButton(action, glyph, label)
+  return ui.button({
+    glyph = glyph, tooltip = noctalia.tr(label), variant = "ghost",
+    onClick = function() noctalia.runAsync({ "noctalia", "msg", action }) end,
+  })
+end
 
-  -- Album art (if available)
-  if artPath ~= "" then
-    table.insert(headerChildren, ui.image({
-      path = artPath,
-      width = 60, height = 60,
-      cornerRadius = 8,
-    }))
-  else
-    table.insert(headerChildren, ui.glyph({ name = "player-pause", size = 22, color = "on_surface/0.3" }))
+local function render(snapshot)
+  local state = nil
+  if type(snapshot) == "string" and snapshot ~= "" then
+    local ok, decoded = pcall(noctalia.json.decode, snapshot)
+    if ok and type(decoded) == "table" then state = decoded end
   end
-
-  -- Title + artist beside the art
-  table.insert(headerChildren, ui.column({ gap = 2, flexGrow = 1, flexShrink = 1 }, {
-    ui.label({
-      text = title or "Paused",
-      fontSize = 13, fontWeight = "bold",
-      color = "on_surface/0.5", wrap = true, maxLines = 1,
-    }),
-    ui.label({
-      text = artist or "",
-      fontSize = 11, fontWeight = "medium",
-      color = "on_surface/0.35", wrap = true, maxLines = 1,
-    }),
-  }))
-
-  panel.render(ui.column({
-    flexGrow = 1, gap = 8, align = "stretch", justify = "center",
-    padding = PANEL_PADDING,
-    minWidth = PANEL_WIDTH, height = PANEL_HEIGHT,
-  }, {
-    ui.row({ gap = 12, align = "center", justify = "center" }, headerChildren),
-    ui.label({
-      text = current or "Paused",
-      fontSize = 18, fontWeight = "bold",
-      color = "on_surface/0.6", textAlign = "center", wrap = true,
-    }),
-  }))
-end
-
-local function renderPlaying(title, artist, prev, current, nextLine, artPath)
   local rows = {}
+  local player = nil
+  local playing = state ~= nil and state.status == "Playing"
+  if playing or (state and state.status == "Paused") then
+    -- Older daemons still supply lyrics. Only a named player can receive transport commands.
+    if type(state.player) == "string" and state.player:match("^[%w_.%-]+$") then player = state.player end
+    local header = {}
+    local titleWidth = 390
+    if state.art_path and state.art_path ~= "" then
+      titleWidth = 318
+      table.insert(header, ui.image({ path = state.art_path, width = 62, height = 62, radius = 8, fit = "cover" }))
+    end
+    local details = { ui.label({ text = state.title or "", fontSize = 19, fontWeight = "bold", maxWidth = titleWidth, maxLines = 1 }) }
+    if state.artist and state.artist ~= "" then
+      table.insert(details, ui.label({ text = state.artist, fontSize = 14, color = "on_surface_variant", maxLines = 1 }))
+    end
+    table.insert(header, ui.column({ gap = 3, flexGrow = 1 }, details))
+    table.insert(rows, ui.row({ gap = 14, align = "center" }, header))
 
-  -- ── Track header: album art + song info ──
-  if title ~= "" and artist ~= "" then
-    local headerChildren = {}
+    local prevText = state.prev or ""
+    local current = state.current
+    if not current or current == "" or current == "..." then
+      current = noctalia.tr(playing and "waiting_for_lyrics" or "paused")
+    end
+    local nextText = state.next or ""
+    local headerHeight = (state.art_path and state.art_path ~= "") and 68 or 50
+    local lyricsBudget = PANEL_HEIGHT - PANEL_PADDING * 2 - 16 - 44 - headerHeight - 12
+    local fit = fitLyricsLayout(prevText, current, nextText, lyricsBudget)
 
-    -- Album art
-    if artPath ~= "" then
-      table.insert(headerChildren, ui.image({
-        path = artPath,
-        width = ART_SIZE, height = ART_SIZE,
-        cornerRadius = 8,
+    local lines = {}
+    if prevText ~= "" then
+      table.insert(lines, ui.label({
+        text = prevText, fontSize = fit.sideSize, color = "on_surface_variant",
+        maxWidth = INNER_WIDTH, maxLines = fit.sideMaxLines,
       }))
     end
-
-    -- Title + artist stacked vertically, beside the art
-    table.insert(headerChildren, ui.column({ gap = 2, flexGrow = 1, flexShrink = 1 }, {
+    table.insert(lines, ui.row({ gap = 10, align = "stretch" }, {
+      ui.box({ width = 2, fill = "primary", radius = 1 }),
       ui.label({
-        text = title,
-        fontSize = 13, fontWeight = "bold",
-        color = "on_surface/0.9", wrap = true, maxLines = 2,
-      }),
-      ui.label({
-        text = artist,
-        fontSize = 11, fontWeight = "medium",
-        color = "primary/0.7", wrap = true, maxLines = 1,
+        text = current, fontSize = fit.curSize, fontWeight = "medium", color = "primary",
+        maxWidth = CURRENT_WIDTH, maxLines = fit.curMaxLines,
       }),
     }))
-
-    table.insert(rows, ui.row({ gap = 12, align = "center" }, headerChildren))
-    table.insert(rows, ui.box({ height = 1, fill = "on_surface/0.06" }))
-  end
-
-  -- ── Previous lyric ──
-  if prev ~= "" then
-    local prevSize = fitFontSize(prev, 14)
-    table.insert(rows, ui.label({
-      text = clampText(prev, prevSize, 2),
-      fontSize = prevSize, fontWeight = "medium",
-      color = "on_surface/0.4", textAlign = "center", wrap = true,
-      maxLines = 2,
-    }))
+    if nextText ~= "" then
+      table.insert(lines, ui.label({
+        text = nextText, fontSize = fit.sideSize, color = "on_surface_variant",
+        maxWidth = INNER_WIDTH, maxLines = fit.sideMaxLines,
+      }))
+    end
+    table.insert(rows, ui.column({ gap = LYRICS_GAP, flexGrow = 1, align = "stretch", justify = "center" }, lines))
   else
-    table.insert(rows, ui.box({ height = 16 }))
+    table.insert(rows, ui.column({ flexGrow = 1, align = "center", justify = "center", gap = 6 }, {
+      ui.glyph({ name = "music", size = 28, color = "on_surface_variant" }),
+      ui.label({ text = noctalia.tr("no_music"), fontSize = 16 }),
+    }))
   end
 
-  -- ── Current lyric ──
-  local currentText = current
-  if currentText == "" then currentText = "..." end
-  local currentSize = fitFontSize(currentText, 18)
-  table.insert(rows, ui.label({
-    text = clampText(currentText, currentSize, 3),
-    fontSize = currentSize, fontWeight = "bold",
-    color = "on_surface/0.95", textAlign = "center", wrap = true,
-    maxLines = 3,
+  local transport
+  if not player and (playing or (state and state.status == "Paused")) then
+    transport = ui.label({ text = noctalia.tr("update_daemon"), fontSize = 12, maxWidth = 240, maxLines = 2, color = "on_surface_variant" })
+  else
+    transport = ui.row({ gap = 4 }, {
+      mediaButton(player, "previous", "player-skip-back", "previous_track"),
+      mediaButton(player, "play-pause", playing and "player-pause" or "player-play", playing and "pause" or "play", true),
+      mediaButton(player, "next", "player-skip-forward", "next_track"),
+    })
+  end
+  table.insert(rows, ui.row({ justify = "space_between", align = "center" }, {
+    transport,
+    ui.row({ gap = 2 }, {
+      volumeButton("volume-down", "volume-2", "volume_down"),
+      volumeButton("volume-up", "volume", "volume_up"),
+    }),
   }))
-
-  -- ── Next lyric ──
-  if nextLine ~= "" then
-    local nextSize = fitFontSize(nextLine, 14)
-    table.insert(rows, ui.label({
-      text = clampText(nextLine, nextSize, 2),
-      fontSize = nextSize, fontWeight = "medium",
-      color = "on_surface/0.4", textAlign = "center", wrap = true,
-      maxLines = 2,
-    }))
-  else
-    table.insert(rows, ui.box({ height = 16 }))
-  end
-
-  panel.render(ui.column({
-    flexGrow = 1, gap = 8, align = "stretch", justify = "center",
-    padding = PANEL_PADDING,
-    minWidth = PANEL_WIDTH, height = PANEL_HEIGHT,
-  }, rows))
+  panel.render(ui.column({ padding = 16, gap = 8, align = "stretch", flexGrow = 1 }, rows))
 end
 
---------------------------------------------------------------------------------
--- Full re-render
---------------------------------------------------------------------------------
-
-local function renderFromState()
-  local state = getState()
-
-  if state.status == "" or state.status == "Stopped" then
-    renderEmpty()
-  elseif state.status == "Paused" then
-    renderPaused(state.title, state.artist, state.current, state.art_path)
-  else
-    renderPlaying(state.title, state.artist, state.prev, state.current, state.next, state.art_path)
-  end
-end
-
---------------------------------------------------------------------------------
--- Lifecycle
---------------------------------------------------------------------------------
+noctalia.state.watch("lyricsSnapshot", function(snapshot)
+  if isOpen then render(snapshot) end
+end)
 
 function onOpen()
-  renderFromState()
+  isOpen = true
+  render(noctalia.readFile(statePath))
+end
 
-  noctalia.state.watch("lyricsTick", function(_tick)
-    renderFromState()
-  end)
+function onClose()
+  isOpen = false
 end

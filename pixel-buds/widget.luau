@@ -9,6 +9,7 @@ local SNAPSHOT_KEY = "pixelbuds_snapshot"
 local snapshot = noctalia.state.get(SNAPSHOT_KEY) or {}
 local hideWhenDisconnected = noctalia.getConfig("hide_when_disconnected") ~= false
 local showPercentage = noctalia.getConfig("show_percentage") ~= false
+local isVertical = barWidget.isVertical()
 
 local function glyphColor()
 	if snapshot.hasBuds ~= true then
@@ -20,7 +21,7 @@ local function glyphColor()
 	if snapshot.primaryState == "charging" then
 		return "primary"
 	end
-	return "on_surface"
+	return nil
 end
 
 local function render()
@@ -32,18 +33,21 @@ local function render()
 		barWidget.setVisible(true)
 	end
 
-	local container = barWidget.isVertical() and ui.column or ui.row
+	local container = isVertical and ui.column or ui.row
 	local children = {
 		ui.glyph({
 			name = hasBuds and "headphones" or "headphones-off",
-			size = 16,
 			color = glyphColor(),
 		}),
 	}
-	if showPercentage and hasBuds and tostring(snapshot.primaryText or "") ~= "" then
-		table.insert(children, ui.label({ text = snapshot.primaryText }))
+	if showPercentage and hasBuds and snapshot.primaryLevel ~= nil then
+		table.insert(children, ui.label({
+			text = tostring(snapshot.primaryLevel) .. (isVertical and "" or "%"),
+			fontSize = isVertical and 13 or nil,
+			color = glyphColor(),
+		}))
 	end
-	barWidget.render(container({ gap = 5, align = "center" }, children))
+	barWidget.render(container({ gap = isVertical and 0 or 4, align = "center" }, children))
 
 	if hasBuds and snapshot.mode == "basic" then
 		barWidget.setTooltip({

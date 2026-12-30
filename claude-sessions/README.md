@@ -13,7 +13,8 @@ and jump to any session's terminal in one click, down to the exact kitty tab.
 - ⚙️ **See what each session is doing.** The tool it's running (`Bash: npm test`, `Edit: src/app.ts`, …), its todo
   progress, your last prompt, model, permission mode, context size and estimated cost.
 - 📊 **Plan limits.** 5-hour, 7-day and per-model weekly usage (e.g. Fable) with reset countdowns.
-- 🎯 **Jump to the terminal.** Click a session to focus its window; on kitty it lands on the exact tab or split.
+- 🎯 **Jump to the terminal.** Click a session or its notification to focus its window; on kitty it lands on the
+  exact tab or split.
 - 📱 **Remote Control.** Sessions shared with `/remote-control` get a *remote* chip and open on claude.ai/code in
   one click. Your Remote Control sessions on other machines show up under *Elsewhere* and notify you when they need
   input. See [Remote Control](#remote-control).
@@ -21,7 +22,7 @@ and jump to any session's terminal in one click, down to the exact kitty tab.
 - ⌨️ **Keyboard and launcher.** Navigate the panel without a mouse, or search sessions from the launcher with `/cs`.
 - 👥 **Multiple accounts.** Sessions started with different `CLAUDE_CONFIG_DIR`s (e.g. personal and work) are
   detected automatically and shown per account, each with its own plan limits.
-- 🖥️ **Works on Hyprland, niri and sway.**
+- 🖥️ **Works on Hyprland, niri, sway and Umbriel.**
 
 ## Plugin
 
@@ -39,8 +40,9 @@ and jump to any session's terminal in one click, down to the exact kitty tab.
 | `jq` | Reads session state and transcripts. |
 | `curl` | Fetches plan limits when `claude-dashboard` isn't installed (see [Privacy](#notes)). |
 | `xdg-open` | The "open folder" and "open transcript" actions. |
-| `hyprctl`, `niri` or `swaymsg` | Focusing a session's window on Hyprland (classic or Lua config), niri or sway. On other compositors everything else still works. |
+| `hyprctl`, `niri`, `swaymsg` or `umbriel` | Focusing a session's window on Hyprland (classic or Lua config), niri, sway or Umbriel. On other compositors everything else still works. |
 | `kitty` *(optional)* | Exact tab/split focusing, and opening new or resumed sessions as kitty tabs. |
+| `tmux` *(optional)* | Focusing sessions that run inside tmux, down to the exact pane. |
 
 ### kitty integration (optional)
 
@@ -54,6 +56,13 @@ listen_on unix:@kitty-{kitty_pid}
 
 Sessions running in any other terminal (or in kitty without remote control) still work: clicking one focuses its
 terminal window, and new sessions open in Noctalia's configured terminal.
+
+### tmux
+
+Sessions running inside tmux, in any terminal, need no setup: clicking one selects its window and pane, switches a
+tmux client to its tmux session, and focuses that client's terminal window. The plugin prefers a client that
+already shows the session, and otherwise switches the most recently active client. If that client runs in kitty
+with remote control enabled, the plugin also switches to its exact kitty tab or split.
 
 ## Usage
 
@@ -70,6 +79,8 @@ It shows one dot per session, sorted by status:
 | Red (with a bell icon) | Needs you: waiting for a permission or an answer |
 | Accent color | Working |
 | Grey | Idle |
+
+On a left or right bar, the dots sit two per row under the icon.
 
 After the dots it shows your plan usage, colored by how close it is to the limit. By default that's the 5-hour window,
 as in the image above. Choose which windows with **Bar limits**, and a linear bar or a ring with **Bar limits style**.
@@ -184,7 +195,8 @@ under **Elsewhere** at the end of that account's section:
   mode and context use.
 - Clicking a card opens the session on claude.ai/code. Its actions are **Open on claude.ai** and **Copy link**.
 - Sessions waiting for you are sorted first, get a red border, turn the bar's bell red and send a
-  *Claude needs you (elsewhere)* notification (if **Notify when a session needs you** is on).
+  *Claude needs you (elsewhere)* notification, which opens the session when clicked (if **Notify when a session
+  needs you** is on).
 - They're in the bar tooltip and the `/cs` launcher too, but don't get dots on the bar.
 
 The list is checked once a minute per account, and again whenever you open the panel, so it can lag a little behind
@@ -242,13 +254,13 @@ list of Remote Control sessions on other machines.
 
 | What | Where it comes from |
 | --- | --- |
-| Accounts | `~/.claude`, the `config_dirs` setting, config dirs inside the `workspace_dirs` folders, and the `CLAUDE_CONFIG_DIR` of running `claude` processes (or, in a separate mount namespace, the dir mounted over `~/.claude`, from `/proc/<pid>/mountinfo`), found by `running.sh` once a minute. The account email is read from `.claude.json`. |
+| Accounts | `~/.claude` if it has a `projects` or `sessions` folder, the `config_dirs` setting, config dirs inside the `workspace_dirs` folders, and the `CLAUDE_CONFIG_DIR` of running `claude` processes (or, in a separate mount namespace, the dir mounted over `~/.claude`, from `/proc/<pid>/mountinfo`), found by `running.sh` once a minute. The account email is read from `.claude.json`. |
 | Live sessions | `<config dir>/sessions/*.json`, written by Claude Code and read every 2 seconds. Leftover files from crashed sessions are ignored by checking `/proc/<pid>`. |
-| Session details | The session transcript in `<config dir>/projects/`, read by `details.sh` only when it changes. |
-| Recent sessions | Transcripts in `<config dir>/projects/`, plus whether `<config dir>/session-env/<session id>` exists and when it was created, to tell which account a session belongs to when config dirs share a `projects` dir. Read by `recent.sh` once a minute. |
+| Session details | The session transcript in `<config dir>/projects/` and its subagent transcripts, read by `details.sh` only when they change and only from where the previous read stopped. |
+| Recent sessions | Transcripts in `<config dir>/projects/`, plus whether `<config dir>/session-env/<session id>` exists and when it was created, to tell which account a session belongs to when config dirs share a `projects` dir. Read by `recent.sh` once a minute; a session is read again only when its transcript's mtime or size changes. |
 | Last prompt | `<config dir>/history.jsonl` |
 | Cost | Estimated from token usage and `pricing-cache.json`. |
-| Terminal | The session process's environment (`/proc/<pid>/environ`), checked once for `KITTY_PID`, `KITTY_WINDOW_ID` and `TERM_PROGRAM`. Nothing else from it is kept. |
+| Terminal | The session process's environment (`/proc/<pid>/environ`), checked once for `KITTY_PID`, `KITTY_WINDOW_ID` and `TERM_PROGRAM`, and for `TMUX` and `TMUX_PANE` when you click a session. For a session inside tmux, the tmux client's environment is also checked for `KITTY_PID` and `KITTY_WINDOW_ID` when you click it. Nothing else from either is kept. |
 | Remote Control | `bridgeSessionId` in `<config dir>/sessions/*.json` for sessions on this machine. Other machines: see below. |
 | Plan limits | See below. |
 
@@ -272,14 +284,18 @@ kept, and only their title, status summary, model, permission mode, context use 
 
 **Processes it runs:**
 
-- `jq`, `grep`, `tail`, `find` and `sha256sum` to extract data;
+- `jq`, `grep`, `tail`, `head`, `tac`, `stat`, `find` and `sha256sum` to extract data;
 - `pgrep` (in `running.sh`) to find running `claude` processes;
-- `kitty @`, `hyprctl`, `niri msg` or `swaymsg` to focus windows and open tabs;
+- `kitty @`, `tmux`, `hyprctl`, `niri msg`, `swaymsg` or `umbriel` to focus windows, panes and tabs, and to open
+  tabs;
 - `xdg-open`;
 - `kill -TERM <pid>` when you stop a session;
 - `claude --resume` when you resume one.
 
-**Files written:** `accounts.json` in the plugin's data dir, which lists the config dirs seen so far.
+**Files written:** `accounts.json` in the plugin's data dir, which lists the config dirs seen so far. Under
+`~/.cache/noctalia-claude-sessions/` (or `$XDG_CACHE_HOME`): `details/<session id>.json`, each transcript's read
+offset plus the summary built so far (title, mode, tool, todos, token totals), and `recent/<session id>`, one cached
+recent-sessions entry. Files untouched for 30 days are deleted.
 
 ### Troubleshooting
 

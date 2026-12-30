@@ -2,9 +2,9 @@ from __future__ import annotations
 
 import importlib.util
 import sys
-import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest import mock
 
 SCRIPTS_DIR = Path(__file__).parent
@@ -32,6 +32,13 @@ class FakePullRequest:
         self.number = number
         self._comments = comments or []
         self.mark_ready_for_review = mock.Mock()
+        self.labels = set()
+
+    def get_labels(self):
+        return [SimpleNamespace(name=name) for name in self.labels]
+
+    def remove_from_labels(self, name):
+        self.labels.remove(name)
 
     def get_issue_comments(self) -> list[FakeComment]:
         return self._comments
@@ -44,6 +51,18 @@ def marker_comment() -> FakeComment:
 
 
 class MarkReadyTests(unittest.TestCase):
+    def test_approval_is_bound_to_owner_and_head(self):
+        def review(id, user, state, head):
+            return SimpleNamespace(id=id, user=SimpleNamespace(login=user), state=state,
+                                   commit_id=head, submitted_at=id)
+
+        approved = review(1, "Owner", "APPROVED", "first")
+        other = review(2, "contributor", "APPROVED", "next")
+        self.assertTrue(pr_mark_ready.approval_state([approved, other], "owner", "first"))
+        self.assertFalse(pr_mark_ready.approval_state([approved, other], "owner", "next"))
+        revoked = review(3, "Owner", "CHANGES_REQUESTED", "first")
+        self.assertFalse(pr_mark_ready.approval_state([approved, revoked], "owner", "first"))
+
     def test_author_reply_marks_pr_ready(self) -> None:
         pull_request = FakePullRequest(comments=[marker_comment()])
         with mock.patch.object(plugin_author, "plugin_author", return_value=(1, "tordex")):
@@ -73,10 +92,12 @@ class MarkReadyTests(unittest.TestCase):
 
     def test_non_author_comment_does_nothing(self) -> None:
         pull_request = FakePullRequest(comments=[marker_comment()])
+        pull_request.labels.add("waiting-for-plugin-author")
         with mock.patch.object(plugin_author, "plugin_author", return_value=(1, "tordex")):
             marked = pr_mark_ready.mark_ready(None, pull_request, "someone-else")
         self.assertFalse(marked)
         pull_request.mark_ready_for_review.assert_not_called()
+        self.assertEqual(pull_request.labels, {"waiting-for-plugin-author"})
 
     def test_without_notification_marker_does_nothing(self) -> None:
         # Draft created by the contributor themselves, not by the notification workflow.
@@ -103,7 +124,7 @@ class MarkReadyTests(unittest.TestCase):
             pr_mark_ready.mark_ready(None, pull_request, "tordex")
         pull_request.mark_ready_for_review.assert_not_called()
 
-    def run_main(self, pull_request: FakePullRequest) -> str:
+    def run_main(self, pull_request: FakePullRequest):
         env = {
             "GITHUB_TOKEN": "token",
             "REPOSITORY": "noctalia-dev/community-plugins",
@@ -111,27 +132,34 @@ class MarkReadyTests(unittest.TestCase):
             "COMMENT_AUTHOR": "tordex",
             "COMMENT_BODY": "Looks good to me.",
         }
-        with tempfile.TemporaryDirectory() as directory:
-            output_path = Path(directory) / "output"
-            env["GITHUB_OUTPUT"] = str(output_path)
-            with (
-                mock.patch.dict("os.environ", env),
-                mock.patch.object(pr_mark_ready, "Github") as github,
-                mock.patch.object(plugin_author, "plugin_author", return_value=(1, "tordex")),
-            ):
-                github.return_value.get_repo.return_value.get_pull.return_value = pull_request
-                self.assertEqual(pr_mark_ready.main([]), 0)
-            return output_path.read_text()
+        enforce = mock.Mock()
+        pull_request.raw_data = {"number": 42, "draft": False}
+        with (
+            mock.patch.dict("os.environ", env, clear=True),
+            mock.patch.object(pr_mark_ready, "Github") as github,
+            mock.patch.object(plugin_author, "plugin_author", return_value=(1, "tordex")),
+            mock.patch.object(pr_mark_ready.runpy, "run_path", return_value={"enforce": enforce}),
+        ):
+            github.return_value.get_repo.return_value.get_pull.return_value = pull_request
+            self.assertEqual(pr_mark_ready.main([]), 0)
+        return enforce
 
-    def test_main_reports_marked_so_the_workflow_runs_the_template_check(self) -> None:
+    def test_main_enforces_template_after_marking_ready(self) -> None:
         # Events from the built-in token trigger no workflows, so the ready_for_review
         # event cannot re-run enforce-pr-template.yml on its own.
-        output = self.run_main(FakePullRequest(comments=[marker_comment()]))
-        self.assertEqual(output, "marked=true\n")
+        pull_request = FakePullRequest(comments=[marker_comment()])
+        pull_request.labels.update(("waiting-for-plugin-author", "stale"))
+        enforce = self.run_main(pull_request)
+        self.assertEqual(pull_request.labels, set())
+        enforce.assert_called_once_with({"pull_request": pull_request.raw_data}, "token")
 
-    def test_main_reports_unmarked_when_nothing_changed(self) -> None:
-        output = self.run_main(FakePullRequest(draft=False, comments=[marker_comment()]))
-        self.assertEqual(output, "marked=false\n")
+    def test_main_clears_wait_on_already_ready_pr_without_reporting_marked(self) -> None:
+        pull_request = FakePullRequest(draft=False, comments=[marker_comment()])
+        pull_request.labels.update(("waiting-for-plugin-author", "stale"))
+        enforce = self.run_main(pull_request)
+        self.assertEqual(pull_request.labels, set())
+        pull_request.mark_ready_for_review.assert_not_called()
+        enforce.assert_not_called()
 
 
 if __name__ == "__main__":

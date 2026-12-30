@@ -14,7 +14,7 @@ auto-accept. Transfers always use HTTPS with the other device's certificate pinn
 
 ## Requirements
 
-- Noctalia 5.4.0 or newer (plugin API 43).
+- Noctalia 5.6.0 or newer (plugin API 56). On older versions the plugin store offers LocalSend Plus 1.4.0.
 - `localsend-controller`, the helper that speaks the LocalSend protocol. Its Rust sources ship with this plugin in
   `controller/`; build it once as shown below.
 - `zenity` for the file and folder pickers.
@@ -27,17 +27,25 @@ in the settings.
 
 ### Building the controller
 
-You need Rust 1.97 or newer with `cargo` and a C compiler (`gcc`). The panel shows the exact command for your
-install, with a button to copy it. It looks like this:
+You need Rust 1.97 or newer with `cargo` and a C compiler (`gcc` or `clang`). When the controller is missing, or
+older than the sources that came with the plugin, the panel says so and offers two buttons: one runs the update
+script in a terminal, the other copies the command. The command is the same in every shell:
 
 ```sh
-cargo install --locked --path ~/.local/state/noctalia/plugins/materialized/<source>/localsend-plus/controller \
-  --target-dir ~/.cache/localsend-plus/target
+sh ~/.local/state/noctalia/plugins/materialized/<source>/localsend-plus/controller/update.sh
 ```
 
-That puts `localsend-controller` in `~/.cargo/bin`. The plugin looks there even when the session's `PATH` does not
-include that folder. Press Retry in the panel afterwards. When a plugin update brings newer controller sources, the
-panel asks you to run the same command again.
+The script checks for `cargo`, the Rust version and a C compiler first. If something is missing it prints the
+commands for your distribution (dnf, apt, pacman, zypper, xbps, apk, rpm-ostree on Fedora Atomic and its
+derivatives, nix-shell on NixOS) and stops; it never installs anything besides the controller. Otherwise it runs
+`cargo install --locked` on the bundled sources, which puts `localsend-controller` in `~/.cargo/bin` (or
+`$CARGO_INSTALL_ROOT/bin`, `$CARGO_HOME/bin`), and tells the plugin to restart with it. If it cannot reach Noctalia,
+press Retry in the panel.
+
+The plugin looks for the controller in `PATH`, `~/.cargo/bin` and `~/.local/bin`, and in the place the script last
+installed it, even when the session's `PATH` does not include those folders. It takes the first one that is new
+enough, so an old copy earlier in `PATH` does not hide a fresh build. When a plugin update brings newer controller
+sources, the panel asks you to run the script again.
 
 The build downloads the Rust crates and the LocalSend core library. The plugin itself never downloads or runs remote
 code.
@@ -57,7 +65,10 @@ confirm. The pin button keeps a device in the list as a favorite. With the defau
 favorites arrive without asking, and the pin's tooltip says so. The plus button next to "Nearby devices" adds a
 device by address when discovery cannot reach it (`192.168.1.20` or `phone.lan:53317`).
 
-An incoming request opens the panel with Accept and Decline. Accepting a text message copies it to the clipboard.
+An incoming request opens the panel with Accept and Decline, and its notification has the same two buttons. When a
+device uses the name of one of your favorites, the notification has only Decline; to accept it, use the panel, which
+shows a warning. Accepting a text message copies it to the clipboard. The notification about received files has Open
+folder and Show file buttons.
 A favorite shows up under the name it had when you pinned it. Any other device can call itself anything, so its
 name comes with the start of its fingerprint, and the panel warns when it uses the name of one of your favorites.
 Requests from devices that are not favorites open the panel and notify at most three times a minute; any beyond
@@ -90,23 +101,26 @@ subnet still sees your name in favorites mode; hidden mode keeps you invisible.
 ## File manager integration
 
 Every file manager can send through the panel: copy files or folders (Ctrl+C), open the panel and press the
-clipboard button of a device. For a context menu entry, the plugin can install one for Dolphin, Nautilus and Nemo,
-each behind its own setting, all off by default. Thunar and Yazi keep custom actions in their own configuration
-files, which the plugin never edits, so for them you add one entry by hand (see below). Every entry opens the panel
-with the selected files, where you pick a device. [Files outside the plugin folder](#files-outside-the-plugin-folder)
-explains how the plugin handles the files it writes.
+clipboard button of a device. For a context menu entry, the plugin can install one for Dolphin, Nautilus, Nemo and
+Luciole, each behind its own setting, all off by default. Thunar, Nordend and Yazi keep custom actions in their own
+configuration files, which the plugin never edits, so for them you add one entry by hand (see below). Every entry
+opens the panel with the selected files, where you pick a device.
+[Files outside the plugin folder](#files-outside-the-plugin-folder) explains how the plugin handles the files it writes.
 
 | Setting | File manager | Files the plugin writes | Where the entry shows up |
 | --- | --- | --- | --- |
 | `dolphin_menu` | Dolphin | `~/.local/share/kio/servicemenus/localsend-plus.desktop` | right-click on files or folders, sometimes in the Actions submenu |
 | `nautilus_menu` | Nautilus (Files) | `~/.local/share/nautilus/scripts/Send with LocalSend Plus` | right-click, Scripts submenu |
 | `nemo_menu` | Nemo | `localsend-plus.nemo_action` and `localsend-plus-send.sh` in `~/.local/share/nemo/actions/` | right-click on files or folders |
+| `luciole_menu` | Luciole | `~/.local/share/luciole/scripts/Send with LocalSend Plus` | right-click on files or folders, Scripts submenu |
 
 Reopen Dolphin after turning `dolphin_menu` on. KDE only reads service menus in your home folder that are
-executable, so the plugin marks the file executable. Nautilus and Nemo pick up their entries by themselves.
+executable, so the plugin marks the file executable. Nautilus and Nemo pick up their entries by themselves, and
+Luciole shows its entry the next time you open the Scripts submenu. Luciole ignores the script when
+`~/.local/share/luciole` or its `scripts` folder can be written by your group or by others.
 
 To install one of these entries by hand instead, copy its file from `extras/` (`extras/localsend-plus.desktop`, or
-`extras/file-managers/` for Nautilus and Nemo) to the path in the table and make scripts and the Dolphin entry
+`extras/file-managers/` for Nautilus, Nemo and Luciole) to the path in the table and make scripts and the Dolphin entry
 executable. For example, for Dolphin:
 
 ```sh
@@ -124,12 +138,27 @@ away.
 Open Edit, then Configure custom actions, add an action, and set:
 
 - Name: `Send with LocalSend Plus`
-- Command: `noctalia msg plugin 0rgl/localsend-plus:service all send "$(printf '%%s\n' %F)"`
+- Command: `set -- %F; noctalia msg plugin 0rgl/localsend-plus:service all send "$(printf '%%s\n' "$#" "$@")"`
 - Icon: `document-send`
 - Appearance conditions: file pattern `*`, with every file type and directories checked
 
-Thunar puts each selected path in quotes for `%F` and turns `%%` into `%`, so this command sends paths with spaces
-correctly.
+Thunar puts each selected path in quotes for `%F` and turns `%%` into `%`. `set --` makes the paths the command's
+arguments, so names with spaces arrive whole, and their number goes first, as in the other entries.
+
+### Nordend
+
+Add this to `~/.config/nordend/config.toml`. Nordend reloads the file by itself, and `nordend --check-config`
+reports an action it could not use:
+
+```toml
+[[action]]
+name = "Send with LocalSend Plus"
+kinds = ["file", "folder"]
+exec = ["sh", "-c", '''noctalia msg plugin 0rgl/localsend-plus:service all send "$(printf '%s\n' "$#" "$@")"''', "sh", "%F"]
+```
+
+Written as a list, the command passes the selected paths to `sh` as separate arguments and never puts them inside
+the shell text.
 
 ### Yazi
 
@@ -203,6 +232,7 @@ install them yourself.
 | `dolphin_menu` | `bool` | `false` | Adds "Send with LocalSend Plus" to Dolphin's context menu (see above). |
 | `nautilus_menu` | `bool` | `false` | Adds "Send with LocalSend Plus" to the Scripts submenu of Nautilus (see above). |
 | `nemo_menu` | `bool` | `false` | Adds "Send with LocalSend Plus" to Nemo's context menu (see above). |
+| `luciole_menu` | `bool` | `false` | Adds "Send with LocalSend Plus" to the Scripts submenu of Luciole (see above). |
 | `terminal_command` | `bool` | `false` | Adds the `localsend` command with Tab completion for fish, bash and zsh (see above). |
 | `port` | `int` | `53317` | LocalSend port (advanced). |
 | `device_model` | `string` | distribution name | Model shown under your name. When empty it comes from `/etc/os-release` (advanced). |
@@ -260,6 +290,11 @@ more.
 The clipboard button never reads or shows text that a password manager marked as a secret, and the controller sends
 nothing if the clipboard changed after the preview. A received text message lands on the clipboard, so a clipboard
 history tool will keep it like anything else you copy.
+
+When a device sends a request to this one, the controller sends one register request back over HTTPS, pinned to the
+device's certificate, to check that the device can be reached at that address. In favorites mode this happens only
+for pinned devices. After the system wakes up from sleep, the plugin refreshes the device list at once and again
+10 s later.
 
 After a declined, withdrawn or expired request, the controller declines further requests from the same certificate
 or the same address silently for 60 s. It

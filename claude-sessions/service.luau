@@ -5,6 +5,7 @@
 -- Sessions with Remote Control on also carry bridgeSessionId, their claude.ai/code session id.
 -- Per-session details (title, current tool, cost, ...) come from the transcript via details.sh,
 -- re-read only when the transcript's mtime changes. Recently closed sessions come from recent.sh.
+local shared = require("./shared.luau")
 local PLUGIN = noctalia.pluginDir()
 local HOME = noctalia.getenv("HOME") or ""
 local DEFAULT_DIR = HOME .. "/.claude"
@@ -28,6 +29,16 @@ local REMOTE_MS = 60000
 local accounts = {} -- dir -> { dir, label, email, hash, limits, api = { windows, at, lastTry, pending }, remote = { list, lastTry, pending } }
 local details = {} -- pid -> { mtime, data, pending }
 local terminals = {} -- pid -> terminal kind; a process's env never changes
+
+-- Publish only when the value changed: every state.set makes the bar and panel rebuild their
+-- whole widget tree, and polling every 2 s with three keys kept noctalia churning nonstop.
+local lastSent = {} -- key -> JSON of the last published value
+local function setState(key, value)
+  local enc = noctalia.json.encode(value)
+  if lastSent[key] == enc then return end
+  lastSent[key] = enc
+  noctalia.state.set(key, value)
+end
 local tracked = {} -- pid -> { status, busySince }
 local current = {}
 local ticks = 0
@@ -35,10 +46,39 @@ local recentPending = false
 local localBridges = {} -- claude.ai/code session ids of Remote Control sessions running on this machine
 local remoteSeen = {} -- remote session id -> last status category (for notifications)
 
+-- Global because noctalia.notify names its handler. `target` is a local session's pid or a claude.ai URL.
+function onNotificationClick(_, target)
+  if type(target) == "string" then noctalia.runAsync({ "xdg-open", target }) return end
+  for _, s in ipairs(current) do
+    if s.pid == target then shared.focus(s) return end
+  end
+end
+
+local function notify(title, body, target)
+  noctalia.notify(title, body, {
+    actions = { { id = "default", label = "Open" } },
+    onAction = "onNotificationClick",
+    context = target,
+  })
+end
+
 local function cfg(key, fallback)
   local v = noctalia.getConfig(key)
   if v == nil then return fallback end
   return v
+end
+
+-- runAsync fork()s the whole shell, ~13 ms at its ~550 MB, so two in one tick blew the 25 ms
+-- callback budget and the tick died before publishing. Queue them; poll() starts one per tick, last.
+-- ponytail: one fork per 2 s tick, so with N busy sessions each one's details lag up to ~2N s;
+-- batch transcripts into one details.sh call if that gets noticeable.
+local spawnQueue = {}
+local function spawn(argv, onResult, timeoutMs)
+  spawnQueue[#spawnQueue + 1] = { argv, onResult, timeoutMs }
+end
+local function spawnNext()
+  local job = table.remove(spawnQueue, 1)
+  if job and not noctalia.runAsync(job[1], job[2], job[3]) then job[2]({ exitCode = -1, stdout = "", stderr = "" }) end
 end
 
 local function normDir(dir)
@@ -74,7 +114,8 @@ local function refreshAccountInfo(a)
     a.email = type(info) == "table" and type(info.oauthAccount) == "table" and info.oauthAccount.emailAddress or nil
     a.infoStamp = stamp
   end
-  a.hashPending = noctalia.runAsync({ PLUGIN .. "/limits.sh", a.dir, "hash" }, function(r)
+  a.hashPending = true
+  spawn({ PLUGIN .. "/limits.sh", a.dir, "hash" }, function(r)
     a.hash = r.exitCode == 0 and noctalia.string.trim(r.stdout or "") or nil
     a.hashPending = false
   end, 5000)
@@ -99,18 +140,21 @@ local function saveAccounts()
   noctalia.writeFile(SAVED, noctalia.json.encode(dirs))
 end
 
+local function isConfigDir(dir)
+  return noctalia.fileExists(dir .. "/projects") or noctalia.fileExists(dir .. "/sessions")
+end
+
 -- Known accounts: the default dir, the `config_dirs` setting, config dirs inside the `workspace_dirs`
 -- folders, dirs seen before, and (async, via running.sh) the config dirs of running claude processes.
 local function discoverAccounts()
-  local added = addAccount(DEFAULT_DIR)
+  -- `claude remote-control` creates ~/.claude for temporary files even when CLAUDE_CONFIG_DIR is set.
+  local added = isConfigDir(DEFAULT_DIR) and addAccount(DEFAULT_DIR)
   for _, d in ipairs(cfg("config_dirs", {}) or {}) do added = addAccount(d) or added end
   for _, root in ipairs(cfg("workspace_dirs", {}) or {}) do
     root = normDir(root)
     for _, name in ipairs(root and noctalia.listDir(root) or {}) do
       local d = string.find(name, "/") and name or root .. "/" .. name
-      if noctalia.fileExists(d .. "/projects") or noctalia.fileExists(d .. "/sessions") then
-        added = addAccount(d) or added
-      end
+      if isConfigDir(d) then added = addAccount(d) or added end
     end
   end
   local saved = SAVED and noctalia.json.decode(noctalia.readFile(SAVED) or "")
@@ -119,7 +163,7 @@ local function discoverAccounts()
     if noctalia.fileExists(dir) then refreshAccountInfo(a) else accounts[dir] = nil; added = true end
   end
   if added then saveAccounts() end
-  noctalia.runAsync({ PLUGIN .. "/running.sh" }, function(r)
+  spawn({ PLUGIN .. "/running.sh" }, function(r)
     local found = false
     for line in string.gmatch(r.stdout or "", "[^\n]+") do found = addAccount(line) or found end
     if found then saveAccounts() end
@@ -142,7 +186,7 @@ local function publishAccounts()
   for _, a in ipairs(accountList()) do
     out[#out + 1] = { dir = a.dir, label = a.label, email = a.email, default = a.dir == DEFAULT_DIR, limits = a.limits }
   end
-  noctalia.state.set("accounts", out)
+  setState("accounts", out)
 end
 
 -- ── Plan limits ─────────────────────────────────────────────────────────────
@@ -194,7 +238,7 @@ local function fetchApiLimits(a)
   local api = a.api
   if api.pending then return end
   api.pending, api.lastTry = true, noctalia.nowMs()
-  local started = noctalia.runAsync({ PLUGIN .. "/limits.sh", a.dir, "fetch" }, function(r)
+  spawn({ PLUGIN .. "/limits.sh", a.dir, "fetch" }, function(r)
     api.pending = false
     local list = r.exitCode == 0 and noctalia.json.decode(r.stdout) or nil
     if type(list) == "table" then
@@ -205,7 +249,6 @@ local function fetchApiLimits(a)
       noctalia.log(`claude-sessions: limits API ({a.label}): {noctalia.string.trim(r.stderr)}`)
     end
   end, 20000)
-  if not started then api.pending = false end
 end
 
 local function readLimits(a)
@@ -240,8 +283,8 @@ local function publishElsewhere()
         local was = remoteSeen[r.id]
         if was and was ~= "need_input" and r.category == "need_input" and cfg("notify_waiting", true) then
           local multi = #accountList() > 1
-          noctalia.notify("Claude needs you (elsewhere)",
-            (multi and `[{a.label}] ` or "") .. r.title .. (r.needs ~= "" and (": " .. r.needs) or ""))
+          notify("Claude needs you (elsewhere)",
+            (multi and `[{a.label}] ` or "") .. r.title .. (r.needs ~= "" and (": " .. r.needs) or ""), r.url)
         end
         remoteSeen[r.id] = r.category or ""
       end
@@ -252,14 +295,14 @@ local function publishElsewhere()
     if (x.category == "need_input") ~= (y.category == "need_input") then return x.category == "need_input" end
     return x.since > y.since
   end)
-  noctalia.state.set("elsewhere", out)
+  setState("elsewhere", out)
 end
 
 local function fetchRemote(a)
   local rem = a.remote
   if rem.pending or noctalia.nowMs() - rem.lastTry < REMOTE_MS then return end
   rem.pending, rem.lastTry = true, noctalia.nowMs()
-  local started = noctalia.runAsync({ PLUGIN .. "/remote.sh", a.dir }, function(r)
+  spawn({ PLUGIN .. "/remote.sh", a.dir }, function(r)
     rem.pending = false
     local list = r.exitCode == 0 and noctalia.json.decode(r.stdout) or nil
     if type(list) == "table" then
@@ -269,7 +312,6 @@ local function fetchRemote(a)
       noctalia.log(`claude-sessions: remote sessions ({a.label}): {noctalia.string.trim(r.stderr)}`)
     end
   end, 20000)
-  if not started then rem.pending = false end
 end
 
 -- ── Sessions ────────────────────────────────────────────────────────────────
@@ -296,7 +338,7 @@ local function publish()
     local d = details[s.pid]
     s.d = d and d.data or nil
   end
-  noctalia.state.set("sessions", current)
+  setState("sessions", current)
 end
 
 local function refreshDetails(s)
@@ -307,7 +349,7 @@ local function refreshDetails(s)
   details[s.pid] = d
   if d.pending or d.mtime == info.mtime then return end
   d.pending = true
-  local started = noctalia.runAsync({ PLUGIN .. "/details.sh", path, s.sessionId, s.account }, function(r)
+  spawn({ PLUGIN .. "/details.sh", path, s.sessionId, s.account }, function(r)
     d.pending = false
     local data = r.exitCode == 0 and noctalia.json.decode(r.stdout) or nil
     if type(data) == "table" then
@@ -316,17 +358,16 @@ local function refreshDetails(s)
       publish()
     end
   end, 15000)
-  if not started then d.pending = false end
 end
 
 local function refreshRecent()
   local count = tonumber(cfg("recent_count", 8)) or 8
-  if count <= 0 then noctalia.state.set("recent", {}) return end
+  if count <= 0 then setState("recent", {}) return end
   if recentPending then return end
   recentPending = true
   local cmd = { PLUGIN .. "/recent.sh", tostring(count + 10) }
   for _, a in ipairs(accountList()) do cmd[#cmd + 1] = a.dir end
-  local started = noctalia.runAsync(cmd, function(r)
+  spawn(cmd, function(r)
     recentPending = false
     local list = r.exitCode == 0 and noctalia.json.decode(r.stdout) or nil
     if type(list) ~= "table" then return end
@@ -336,9 +377,8 @@ local function refreshRecent()
     for _, x in ipairs(list) do
       if not live[x.sessionId] and #out < count then out[#out + 1] = x end
     end
-    noctalia.state.set("recent", out)
+    setState("recent", out)
   end, 15000)
-  if not started then recentPending = false end
 end
 
 local function label(s)
@@ -362,11 +402,11 @@ local function track(sessions)
     local t = tracked[s.pid]
     if t then
       if t.status ~= "waiting" and s.status == "waiting" and cfg("notify_waiting", true) then
-        noctalia.notify("Claude needs you", label(s) .. (s.waitingFor ~= "" and (": " .. s.waitingFor) or ""))
+        notify("Claude needs you", label(s) .. (s.waitingFor ~= "" and (": " .. s.waitingFor) or ""), s.pid)
       elseif t.status == "busy" and s.status == "idle" and cfg("notify_finished", true) and t.busySince then
         local took = s.since - t.busySince
         if took >= (tonumber(cfg("finished_min_minutes", 2)) or 2) * 60000 then
-          noctalia.notify("Claude finished", `{label(s)} · {dur(took)}`)
+          notify("Claude finished", `{label(s)} · {dur(took)}`, s.pid)
         end
       end
     else
@@ -407,7 +447,10 @@ local function readSessions(a, into)
 end
 
 local function poll()
-  if ticks % SLOW_EVERY == 0 then discoverAccounts() end
+  -- Advance first: a tick that dies over budget must not pin us on the discovery tick.
+  local tick = ticks
+  ticks += 1
+  if tick % SLOW_EVERY == 0 then discoverAccounts() end
   local hideMs = (tonumber(cfg("hide_idle_hours", 0)) or 0) * 3600000
   local now = noctalia.nowMs()
   local sessions = {}
@@ -435,8 +478,8 @@ local function poll()
   publishAccounts()
   publish()
   publishElsewhere()
-  if gone or ticks % SLOW_EVERY == 1 then refreshRecent() end
-  ticks += 1
+  if gone or tick % SLOW_EVERY == 1 then refreshRecent() end
+  spawnNext()
 end
 
 noctalia.state.watch("command", function(v)
